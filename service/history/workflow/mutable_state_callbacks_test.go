@@ -5,6 +5,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/uber-go/tally/v4"
+	tallyprometheus "github.com/uber-go/tally/v4/prometheus"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -23,6 +26,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/effect"
+	"go.temporal.io/server/common/links"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
@@ -822,4 +826,58 @@ func (s *mutableStateSuite) TestApplyWorkflowExecutionSignaledCountsWriteAndDupl
 	wf, ctx, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
 	s.Require().NoError(err)
 	s.Equal(int64(10), wf.IncomingSignals[requestID].Get(ctx).GetEventId())
+}
+
+func (s *mutableStateSuite) TestAttachmentLimitMetricsSharePrometheusLabels() {
+	s.mockConfig.MaxCallbacksPerWorkflow = dynamicconfig.GetIntPropertyFnFilteredByNamespace(0)
+	registry := prometheus.NewRegistry()
+	var registerErrors []error
+	reporter := tallyprometheus.NewReporter(tallyprometheus.Options{
+		Registerer: registry,
+		Gatherer:   registry,
+		OnRegisterError: func(err error) {
+			registerErrors = append(registerErrors, err)
+		},
+	})
+	scope, closer := tally.NewRootScope(tally.ScopeOptions{CachedReporter: reporter}, 0)
+	s.T().Cleanup(func() { s.NoError(closer.Close()) })
+	handler := metrics.NewTallyMetricsHandler(metrics.ClientConfig{}, scope)
+	s.mockShard.SetMetricsHandler(handler)
+
+	ms := s.mutableState
+	ms.metricsHandler = handler.WithTags(metrics.OperationTag(metrics.WorkflowContextScope))
+	err := ms.addCompletionCallbacksHsm(&historypb.HistoryEvent{}, "request", testCompletionCallbacks(1))
+	var failedPrecondition *serviceerror.FailedPrecondition
+	s.ErrorAs(err, &failedPrecondition)
+
+	cfg := test.NewLinksValidatorConfig()
+	cfg.MetricsHandler = handler
+	cfg.MaxLinksPerExecution = dynamicconfig.GetIntPropertyFnFilteredByNamespace(0)
+	validator := test.NewLinksValidator(s.T(), cfg)
+	err = validator.ValidateAdditions(s.namespaceEntry.Name().String(), []*commonpb.Link{{}}, links.Usage{})
+	s.ErrorAs(err, &failedPrecondition)
+
+	s.Require().Empty(registerErrors)
+	s.Require().NoError(closer.Close())
+	families, err := registry.Gather()
+	s.Require().NoError(err)
+	counts := make(map[string]float64)
+	for _, family := range families {
+		if family.GetName() != metrics.AttachLimitExceeded.Name() {
+			continue
+		}
+		for _, series := range family.GetMetric() {
+			labels := make(map[string]string)
+			for _, label := range series.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			s.Len(labels, 2)
+			s.Equal(s.namespaceEntry.Name().String(), labels["namespace"])
+			counts[labels["limit"]] = series.GetCounter().GetValue()
+		}
+	}
+	s.Equal(map[string]float64{
+		"max_callbacks_per_workflow": 1,
+		"max_links_per_component":    1,
+	}, counts)
 }
