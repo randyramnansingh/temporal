@@ -16,10 +16,14 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/service/history/historybuilder"
 	"go.temporal.io/server/service/history/hsm"
 	"go.temporal.io/server/service/history/hsm/hsmtest"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -67,6 +71,18 @@ func (s *nDCEventReapplicationSuite) SetupTest() {
 	s.hsmNode = root
 }
 
+func (s *nDCEventReapplicationSuite) newReapplyMutableState(suppress func(func() error) error) *historyi.MockMutableState {
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().WithHistoryAttachmentMetricsSuppressed(gomock.Any()).DoAndReturn(suppress).Times(1)
+	return ms
+}
+
+func newReapplyHistoryBuilder() *historybuilder.HistoryBuilder {
+	return historybuilder.New(clock.NewEventTimeSource(), func(n int) ([]int64, error) {
+		return make([]int64, n), nil
+	}, 1, common.FirstEventID, nil, metrics.NoopMetricsHandler, dynamicconfig.GetIntPropertyFn(0))
+}
+
 func (s *nDCEventReapplicationSuite) TearDownTest() {
 	s.controller.Finish()
 }
@@ -101,7 +117,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_WorkflowExec
 	}
 	attr := event.GetWorkflowExecutionOptionsUpdatedEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -151,7 +167,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_WorkflowExec
 	}
 	attr := event.GetWorkflowExecutionOptionsUpdatedEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -211,7 +227,8 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Signal() {
 	}
 	attr := event.GetWorkflowExecutionSignaledEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	builder := newReapplyHistoryBuilder()
+	msCurrent := s.newReapplyMutableState(builder.WithAttachmentMetricsSuppressed)
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -224,7 +241,9 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Signal() {
 		attr.GetHeader(),
 		"",
 		event.Links,
-	).Return(event, nil)
+	).DoAndReturn(func(name string, input *commonpb.Payloads, identity string, header *commonpb.Header, requestID string, links []*commonpb.Link) (*historypb.HistoryEvent, error) {
+		return builder.AddWorkflowExecutionSignaledEvent(name, input, identity, header, nil, requestID, links), nil
+	})
 	msCurrent.EXPECT().HSM().Return(s.hsmNode).AnyTimes()
 	msCurrent.EXPECT().IsWorkflowPendingOnWorkflowTaskBackoff().Return(true)
 	dedupResource := definition.NewEventReappliedID(runID, event.GetEventId(), event.GetVersion())
@@ -237,6 +256,13 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Signal() {
 	appliedEvent, err := s.nDCReapplication.ReapplyEvents(context.Background(), msCurrent, updateRegistry, events, runID)
 	s.NoError(err)
 	s.Len(appliedEvent, 1)
+
+	fresh := builder.AddWorkflowExecutionSignaledEvent(attr.GetSignalName(), nil, "", nil, nil, "", event.GetLinks())
+	mutation, err := builder.Finish(true)
+	s.Require().NoError(err)
+	s.Require().Len(mutation.DBEventsBatches, 1)
+	s.Require().Len(mutation.DBEventsBatches[0], 2)
+	s.Equal([]*historypb.HistoryEvent{fresh}, builder.NewAttachmentEvents(mutation.DBEventsBatches, mutation.DBBufferBatch))
 }
 
 func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Update() {
@@ -249,7 +275,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Update() {
 			EventId:   105,
 			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
 			Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateAdmittedEventAttributes{WorkflowExecutionUpdateAdmittedEventAttributes: &historypb.WorkflowExecutionUpdateAdmittedEventAttributes{
-				Request: &updatepb.Request{Input: &updatepb.Input{Args: payloads.EncodeString("update-request-payload")}, Meta: &updatepb.Meta{UpdateId: "update-1"}},
+				Request: &updatepb.Request{Input: &updatepb.Input{Args: payloads.EncodeString("update-request-payload")}, Meta: &updatepb.Meta{UpdateId: "update-1"}, CompletionCallbacks: []*commonpb.Callback{{}}},
 				Origin:  enumspb.UPDATE_ADMITTED_EVENT_ORIGIN_UNSPECIFIED,
 			}},
 		},
@@ -257,32 +283,37 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Update() {
 			EventId:   105,
 			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
 			Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateAcceptedEventAttributes{WorkflowExecutionUpdateAcceptedEventAttributes: &historypb.WorkflowExecutionUpdateAcceptedEventAttributes{
-				AcceptedRequest:    &updatepb.Request{Input: &updatepb.Input{Args: payloads.EncodeString("update-request-payload")}, Meta: &updatepb.Meta{UpdateId: "update-2"}},
+				AcceptedRequest:    &updatepb.Request{Input: &updatepb.Input{Args: payloads.EncodeString("update-request-payload")}, Meta: &updatepb.Meta{UpdateId: "update-2"}, CompletionCallbacks: []*commonpb.Callback{{}}},
 				ProtocolInstanceId: "update-2",
 			}},
 		},
 	} {
 
-		msCurrent := historyi.NewMockMutableState(s.controller)
+		builder := newReapplyHistoryBuilder()
+		msCurrent := s.newReapplyMutableState(builder.WithAttachmentMetricsSuppressed)
 		msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 		msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 		updateRegistry := update.NewRegistry(msCurrent)
 		msCurrent.EXPECT().IsWorkflowExecutionRunning().Return(true).Times(2)
 		msCurrent.EXPECT().GetExecutionInfo().Return(execution).AnyTimes()
+		admitUpdate := func(request *updatepb.Request, origin enumspb.UpdateAdmittedEventOrigin) (*historypb.HistoryEvent, error) {
+			event, _ := builder.AddWorkflowExecutionUpdateAdmittedEvent(request, origin)
+			return event, nil
+		}
 		switch event.EventType {
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED:
 			attr := event.GetWorkflowExecutionUpdateAdmittedEventAttributes()
 			msCurrent.EXPECT().AddWorkflowExecutionUpdateAdmittedEvent(
 				attr.GetRequest(),
 				enumspb.UPDATE_ADMITTED_EVENT_ORIGIN_UNSPECIFIED,
-			).Return(event, nil)
+			).DoAndReturn(admitUpdate)
 			msCurrent.EXPECT().GetCompletedUpdate(gomock.Any(), attr.GetRequest().GetMeta().GetUpdateId()).Return(nil, serviceerror.NewNotFound(""))
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED:
 			attr := event.GetWorkflowExecutionUpdateAcceptedEventAttributes()
 			msCurrent.EXPECT().AddWorkflowExecutionUpdateAdmittedEvent(
 				attr.GetAcceptedRequest(),
 				enumspb.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY,
-			).Return(event, nil)
+			).DoAndReturn(admitUpdate)
 			msCurrent.EXPECT().GetCompletedUpdate(gomock.Any(), attr.GetProtocolInstanceId()).Return(nil, serviceerror.NewNotFound(""))
 		}
 		msCurrent.EXPECT().HSM().Return(s.hsmNode).AnyTimes()
@@ -297,6 +328,11 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Update() {
 		appliedEvent, err := s.nDCReapplication.ReapplyEvents(context.Background(), msCurrent, updateRegistry, events, runID)
 		s.NoError(err)
 		s.Len(appliedEvent, 1)
+		mutation, err := builder.Finish(true)
+		s.Require().NoError(err)
+		s.Require().Len(mutation.DBEventsBatches, 1)
+		s.Require().Len(mutation.DBEventsBatches[0], 1)
+		s.Empty(builder.NewAttachmentEvents(mutation.DBEventsBatches, mutation.DBBufferBatch))
 	}
 }
 
@@ -312,7 +348,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_Noop() {
 		}},
 	}
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -356,7 +392,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_PartialAppliedEvent() {
 	}
 	attr1 := event1.GetWorkflowExecutionSignaledEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -404,7 +440,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_Error() {
 	}
 	attr := event.GetWorkflowExecutionSignaledEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -444,7 +480,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Termination(
 			Identity: "test",
 		}},
 	}
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -502,7 +538,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_NoPendingWor
 	}
 	attr := event.GetWorkflowExecutionSignaledEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -556,7 +592,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_PausedWorkflow_NoWorkflow
 	}
 	attr := event.GetWorkflowExecutionSignaledEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)

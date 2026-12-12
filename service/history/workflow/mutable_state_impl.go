@@ -1191,6 +1191,10 @@ func (ms *MutableStateImpl) queueAttachmentMetrics(ctx context.Context, write an
 	}
 }
 
+func (ms *MutableStateImpl) WithHistoryAttachmentMetricsSuppressed(f func() error) error {
+	return ms.hBuilder.WithAttachmentMetricsSuppressed(f)
+}
+
 func (ms *MutableStateImpl) SetBaseWorkflow(
 	baseRunID string,
 	baseRunLowestCommonAncestorEventID int64,
@@ -8275,6 +8279,7 @@ func (ms *MutableStateImpl) CloseTransactionAsMutation(
 	if err := ms.cleanupTransaction(); err != nil {
 		return nil, nil, err
 	}
+	ms.queueAttachmentMetrics(ctx, workflowMutation, result.attachmentEvents)
 	return workflowMutation, result.workflowEventsSeq, nil
 }
 

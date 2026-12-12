@@ -846,15 +846,15 @@ var (
 
 	HistoryEventLinksAttached = NewCounterDef(
 		"history_event_links_attached",
-		WithDescription("Number of top-level links on the start event of a successfully created workflow, by namespace, event type, and link variant. Excludes inherited links."),
+		WithDescription("Number of top-level links on history events first persisted by an acknowledged active workflow write, by namespace, event type, and link variant. Includes newly persisted buffered events even if later dropped. Excludes inherited links and reapplied events."),
 	)
 	HistoryEventLinksPerEvent = NewDimensionlessHistogramDef(
 		"history_event_links_per_event",
-		WithDescription("Number of top-level links per linked start event of a successfully created workflow, by namespace and event type. Excludes starts with inherited links."),
+		WithDescription("Number of top-level links per linked event first persisted by an acknowledged active workflow write, by namespace and event type. Includes newly persisted buffered events even if later dropped. Excludes starts with inherited links and reapplied events."),
 	)
 	HistoryEventCompletionCallbacksAttached = NewCounterDef(
 		"history_event_completion_callbacks_attached",
-		WithDescription("Number of completion callbacks on the start event of a successfully created workflow, by namespace and event type. Excludes inherited callbacks."),
+		WithDescription("Number of completion callbacks on history events first persisted by an acknowledged active workflow write, by namespace and event type. Includes newly persisted buffered events even if later dropped. Excludes inherited callbacks and reapplied events."),
 	)
 
 	// History

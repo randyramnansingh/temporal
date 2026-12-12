@@ -47,8 +47,9 @@ type EventStore struct {
 	callbackMirrorEventIDs map[CallbackMirrorEventKey]int64
 	updateCallbackEventIDs map[UpdateCallbackRequestKey]int64
 
-	metricsHandler   metrics.Handler
-	attachmentEvents map[*historypb.HistoryEvent]struct{}
+	metricsHandler              metrics.Handler
+	attachmentEvents            map[*historypb.HistoryEvent]struct{}
+	attachmentMetricsSuppressed bool
 }
 
 func (b *EventStore) IsDirty() bool {
@@ -85,8 +86,18 @@ func (b *EventStore) LastEventVersion() (int64, bool) {
 	return common.EmptyVersion, false
 }
 
+// WithAttachmentMetricsSuppressed runs f without collecting history attachment observations.
+func (b *EventStore) WithAttachmentMetricsSuppressed(f func() error) error {
+	wasSuppressed := b.attachmentMetricsSuppressed
+	b.attachmentMetricsSuppressed = true
+	defer func() {
+		b.attachmentMetricsSuppressed = wasSuppressed
+	}()
+	return f()
+}
+
 func (b *EventStore) trackAttachmentEvent(event *historypb.HistoryEvent) {
-	if event.GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
+	if b.attachmentMetricsSuppressed {
 		return
 	}
 
@@ -144,7 +155,7 @@ func (b *EventStore) add(
 		b.appendToLatestBatch(event)
 		batchID = b.memLatestBatch[0].EventId
 	}
-	// Track the start event for the successful workflow creation metrics.
+	// Only newly added events are candidates. Flushing also appends previously persisted events.
 	b.trackAttachmentEvent(event)
 	return event, batchID
 }

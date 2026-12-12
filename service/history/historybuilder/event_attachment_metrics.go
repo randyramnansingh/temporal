@@ -64,7 +64,29 @@ func linkVariant(link *commonpb.Link) string {
 	}
 }
 
-// completionCallbackCount returns the number of completion callbacks on a start event.
+// completionCallbackCount returns the number of completion callbacks carried by an event.
+// Completion callbacks live on the event attributes rather than on event.Links.
+//
+// WorkflowExecutionUpdateAdmitted and WorkflowExecutionUpdateAccepted never both carry the request
+// for the same update: in the normal flow only the Accepted event has an AcceptedRequest, and after
+// a reset the Admitted event carries it while AcceptedRequest is nil. So counting both does not
+// double count.
 func completionCallbackCount(event *historypb.HistoryEvent) int {
-	return len(event.GetWorkflowExecutionStartedEventAttributes().GetCompletionCallbacks())
+	switch event.GetEventType() {
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED:
+		return len(event.GetWorkflowExecutionStartedEventAttributes().GetCompletionCallbacks())
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED:
+		attrs := event.GetWorkflowExecutionOptionsUpdatedEventAttributes()
+		count := len(attrs.GetAttachedCompletionCallbacks())
+		for _, updateOptions := range attrs.GetWorkflowUpdateOptions() {
+			count += len(updateOptions.GetAttachedCompletionCallbacks())
+		}
+		return count
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED:
+		return len(event.GetWorkflowExecutionUpdateAdmittedEventAttributes().GetRequest().GetCompletionCallbacks())
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED:
+		return len(event.GetWorkflowExecutionUpdateAcceptedEventAttributes().GetAcceptedRequest().GetCompletionCallbacks())
+	default:
+		return 0
+	}
 }
