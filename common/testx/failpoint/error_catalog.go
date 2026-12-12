@@ -59,7 +59,7 @@ func ErrorName(err error) string {
 }
 
 // ResolveError returns the error declared with name, or an error that lists the declared names.
-func ResolveError(name string) (error, error) {
+func ResolveError(name string) (declared, lookupErr error) {
 	errorsMu.Lock()
 	defer errorsMu.Unlock()
 	if err, ok := declaredErrors[name]; ok {
