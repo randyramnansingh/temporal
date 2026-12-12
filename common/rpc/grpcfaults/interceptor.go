@@ -66,6 +66,7 @@ func scopeOf(resolveNamespaceID func(namespace.Name) namespace.ID) func(method s
 			id = namespace.ID(request.GetId())
 		case interceptor.NamespaceIDGetter:
 			id = namespace.ID(request.GetNamespaceId())
+		default:
 		}
 		if id == "" && resolveNamespaceID != nil {
 			if request, ok := message.(interceptor.NamespaceNameGetter); ok {
