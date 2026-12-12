@@ -207,8 +207,8 @@ func TestDeclaredKeysMatchStoreInterfaces(t *testing.T) {
 		t.Run(string(store.name), func(t *testing.T) {
 			t.Parallel()
 			var want []string
-			for i := range store.typ.NumMethod() {
-				method := store.typ.Method(i)
+			for method := range store.typ.Methods() {
+				method := method
 				if method.Type.NumIn() > 0 && method.Type.In(0) == reflect.TypeFor[context.Context]() {
 					want = append(want, method.Name)
 				}
