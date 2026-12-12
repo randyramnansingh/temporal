@@ -56,6 +56,7 @@ import (
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/transitionhistory"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/primitives/timestamp"
@@ -12705,4 +12706,38 @@ func (s *mutableStateSuite) TestStickyScheduleToStartTimeoutForBoundWorkflow() {
 			s.Equal(tc.wantTimeout, timeout.AsDuration())
 		})
 	}
+}
+
+func TestAttachmentMetricsAreScopedToEachWrite(t *testing.T) {
+	t.Parallel()
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	state := &MutableStateImpl{
+		metricsHandler: handler,
+		namespaceEntry: tests.GlobalNamespaceEntry,
+	}
+	ctx := WithAttachmentMetrics(t.Context())
+	mutation := &persistence.WorkflowMutation{}
+	snapshot := &persistence.WorkflowSnapshot{}
+	link := &commonpb.Link{Variant: &commonpb.Link_BatchJob_{BatchJob: &commonpb.Link_BatchJob{JobId: "job"}}}
+	state.queueAttachmentMetrics(ctx, mutation, []*historypb.HistoryEvent{
+		{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, Links: []*commonpb.Link{link}},
+	})
+	state.queueAttachmentMetrics(ctx, snapshot, []*historypb.HistoryEvent{
+		{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, Links: []*commonpb.Link{link, link}},
+	})
+
+	counts := func() []any {
+		var values []any
+		for _, recording := range capture.SnapshotMetric(metrics.HistoryEventLinksAttached.Name()) {
+			values = append(values, recording.Value)
+		}
+		return values
+	}
+	recordCommittedAttachmentMetrics(WithAttachmentMetrics(ctx), mutation, snapshot)
+	require.Empty(t, counts())
+	recordCommittedAttachmentMetrics(ctx, mutation)
+	require.Equal(t, []any{int64(1)}, counts())
+	recordCommittedAttachmentMetrics(ctx, mutation, snapshot)
+	require.Equal(t, []any{int64(1), int64(2)}, counts())
 }

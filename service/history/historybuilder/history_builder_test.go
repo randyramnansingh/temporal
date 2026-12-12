@@ -27,6 +27,7 @@ import (
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/tests"
@@ -2887,4 +2888,64 @@ func (s *historyBuilderSuite) TestUpdateAcceptedLinksAreIncludedInBatchSize() {
 	})
 	protorequire.ProtoSliceEqual(s.T(), []*commonpb.Link{link}, event.GetLinks())
 	s.Equal(proto.Size(marker)+proto.Size(event), b.memLatestBatchSize)
+}
+
+func TestEventAttachmentsSkipInheritedStarts(t *testing.T) {
+	t.Parallel()
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	timeSource := clock.NewEventTimeSource()
+	link := &commonpb.Link{Variant: &commonpb.Link_WorkflowEvent_{WorkflowEvent: &commonpb.Link_WorkflowEvent{}}}
+	request := &workflowservice.StartWorkflowExecutionRequest{
+		Links: []*commonpb.Link{link, link},
+		CompletionCallbacks: []*commonpb.Callback{
+			{Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{}}},
+		},
+	}
+
+	for _, run := range []struct {
+		id        string
+		previous  string
+		initiator enumspb.ContinueAsNewInitiator
+	}{
+		{id: "initial"},
+		{id: "continued", previous: "initial", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW},
+		{id: "continued-again", previous: "continued", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW},
+		{id: "retry", previous: "continued-again", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY},
+	} {
+		builder := New(timeSource, nil, 1, common.FirstEventID, nil, handler, dynamicconfig.GetIntPropertyFn(0))
+		event := builder.AddWorkflowExecutionStartedEvent(timeSource.Now(), &historyservice.StartWorkflowExecutionRequest{
+			StartRequest:           request,
+			ContinueAsNewInitiator: run.initiator,
+		}, nil, run.previous, "initial", run.id)
+		require.Len(t, event.GetLinks(), 2)
+		require.Len(t, event.GetWorkflowExecutionStartedEventAttributes().GetCompletionCallbacks(), 1)
+		EmitAttachmentMetrics(handler, metrics.NamespaceTag("test-namespace"), builder.NewAttachmentEvents([][]*historypb.HistoryEvent{{event}}, nil))
+	}
+
+	for _, metric := range []struct {
+		name  string
+		value int64
+	}{
+		{metrics.HistoryEventLinksAttached.Name(), 2},
+		{metrics.HistoryEventLinksPerEvent.Name(), 2},
+		{metrics.HistoryEventCompletionCallbacksAttached.Name(), 1},
+	} {
+		recordings := capture.SnapshotMetric(metric.name)
+		require.Len(t, recordings, 1, metric.name)
+		require.Equal(t, metric.value, recordings[0].Value, metric.name)
+	}
+}
+
+func TestLinkVariantTagValues(t *testing.T) {
+	t.Parallel()
+	var link commonpb.Link
+	variant := link.ProtoReflect().Descriptor().Oneofs().ByName("variant")
+	require.NotNil(t, variant)
+	fields := variant.Fields()
+	for i := range fields.Len() {
+		field := fields.Get(i)
+		link.ProtoReflect().Mutable(field)
+		require.Equal(t, string(field.Name()), linkVariant(&link))
+	}
 }

@@ -1173,6 +1173,24 @@ func (ms *MutableStateImpl) SetHistoryBuilder(hBuilder *historybuilder.HistoryBu
 	ms.hBuilder = hBuilder
 }
 
+func (ms *MutableStateImpl) queueAttachmentMetrics(ctx context.Context, write any, attachmentEvents []*historypb.HistoryEvent) {
+	if len(attachmentEvents) == 0 {
+		return
+	}
+	scope, ok := ctx.Value(attachmentMetricsContextKey{}).(*attachmentMetrics)
+	if !ok {
+		return
+	}
+	if scope.pending == nil {
+		scope.pending = make(map[any]func())
+	}
+	handler := ms.metricsHandler
+	namespaceTag := metrics.NamespaceTag(ms.namespaceEntry.Name().String())
+	scope.pending[write] = func() {
+		historybuilder.EmitAttachmentMetrics(handler, namespaceTag, attachmentEvents)
+	}
+}
+
 func (ms *MutableStateImpl) SetBaseWorkflow(
 	baseRunID string,
 	baseRunLowestCommonAncestorEventID int64,
@@ -8302,6 +8320,7 @@ func (ms *MutableStateImpl) CloseTransactionAsSnapshot(
 	if err := ms.cleanupTransaction(); err != nil {
 		return nil, nil, err
 	}
+	ms.queueAttachmentMetrics(ctx, workflowSnapshot, result.attachmentEvents)
 	return workflowSnapshot, result.workflowEventsSeq, nil
 }
 
@@ -8345,6 +8364,7 @@ func (ms *MutableStateImpl) updateMemo(
 }
 
 type closeTransactionResult struct {
+	attachmentEvents   []*historypb.HistoryEvent
 	workflowEventsSeq  []*persistence.WorkflowEvents
 	bufferEvents       []*historypb.HistoryEvent
 	clearBuffer        bool
@@ -8509,7 +8529,12 @@ func (ms *MutableStateImpl) closeTransaction(
 		ms.dbRecordVersion += 1
 	}
 
+	var attachmentEvents []*historypb.HistoryEvent
+	if transactionPolicy == historyi.TransactionPolicyActive {
+		attachmentEvents = ms.hBuilder.NewAttachmentEvents(eventBatches, bufferEvents)
+	}
 	return closeTransactionResult{
+		attachmentEvents:   attachmentEvents,
 		workflowEventsSeq:  workflowEventsSeq,
 		bufferEvents:       bufferEvents,
 		clearBuffer:        clearBuffer,

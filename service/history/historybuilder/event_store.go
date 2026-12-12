@@ -47,7 +47,8 @@ type EventStore struct {
 	callbackMirrorEventIDs map[CallbackMirrorEventKey]int64
 	updateCallbackEventIDs map[UpdateCallbackRequestKey]int64
 
-	metricsHandler metrics.Handler
+	metricsHandler   metrics.Handler
+	attachmentEvents map[*historypb.HistoryEvent]struct{}
 }
 
 func (b *EventStore) IsDirty() bool {
@@ -84,6 +85,45 @@ func (b *EventStore) LastEventVersion() (int64, bool) {
 	return common.EmptyVersion, false
 }
 
+func (b *EventStore) trackAttachmentEvent(event *historypb.HistoryEvent) {
+	if event.GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
+		return
+	}
+
+	// A start with a previous run carries forward that run's start links and any inherited callbacks.
+	if event.GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId() != "" {
+		return
+	}
+	if len(event.GetLinks()) == 0 && completionCallbackCount(event) == 0 {
+		return
+	}
+	if b.attachmentEvents == nil {
+		b.attachmentEvents = make(map[*historypb.HistoryEvent]struct{})
+	}
+	b.attachmentEvents[event] = struct{}{}
+}
+
+// NewAttachmentEvents selects fresh attachment events from the batches being persisted.
+func (b *EventStore) NewAttachmentEvents(eventBatches [][]*historypb.HistoryEvent, newBufferedEvents []*historypb.HistoryEvent) []*historypb.HistoryEvent {
+	if len(b.attachmentEvents) == 0 {
+		return nil
+	}
+
+	var attachmentEvents []*historypb.HistoryEvent
+	collect := func(events []*historypb.HistoryEvent) {
+		for _, event := range events {
+			if _, ok := b.attachmentEvents[event]; ok {
+				attachmentEvents = append(attachmentEvents, event)
+			}
+		}
+	}
+	for _, batch := range eventBatches {
+		collect(batch)
+	}
+	collect(newBufferedEvents)
+	return attachmentEvents
+}
+
 func (b *EventStore) add(
 	event *historypb.HistoryEvent,
 ) (*historypb.HistoryEvent, int64) {
@@ -104,6 +144,8 @@ func (b *EventStore) add(
 		b.appendToLatestBatch(event)
 		batchID = b.memLatestBatch[0].EventId
 	}
+	// Track the start event for the successful workflow creation metrics.
+	b.trackAttachmentEvent(event)
 	return event, batchID
 }
 

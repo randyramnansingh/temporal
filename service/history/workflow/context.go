@@ -627,6 +627,8 @@ func (c *ContextImpl) CreateWorkflowExecution(
 		return err
 	}
 
+	recordCommittedAttachmentMetrics(ctx, newWorkflow)
+
 	engine, err := shardContext.GetEngine(ctx)
 	if err != nil {
 		return err
