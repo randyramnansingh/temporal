@@ -286,7 +286,6 @@ func TestDeclaredKeysMatchStoreInterfaces(t *testing.T) {
 			t.Parallel()
 			var want []string
 			for method := range store.typ.Methods() {
-				method := method
 				if method.Type.NumIn() > 0 && method.Type.In(0) == reflect.TypeFor[context.Context]() {
 					want = append(want, method.Name)
 				}
